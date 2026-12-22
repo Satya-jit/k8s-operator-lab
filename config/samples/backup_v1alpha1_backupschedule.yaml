@@ -1,0 +1,12 @@
+apiVersion: backup.platform.dev/v1alpha1
+kind: BackupSchedule
+metadata:
+  name: nightly-app-backup
+  namespace: demo
+spec:
+  schedule: "0 2 * * *" # 02:00 every night
+  target:
+    kind: StatefulSet
+    name: app-db
+  retention: 14
+  suspend: false
