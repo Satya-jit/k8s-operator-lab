@@ -8,5 +8,7 @@ spec:
   target:
     kind: StatefulSet
     name: app-db
+  image: ghcr.io/example/backup-tool:v1.2.3 # placeholder: your backup image
+  args: ["--full"]
   retention: 14
   suspend: false

@@ -7,7 +7,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 ## Roadmap
 - [x] Day 1: API design — `BackupSchedule` CRD types + sample manifest
 - [x] Day 2: manager + reconciler skeleton, generated CRD/RBAC manifests
-- [ ] Reconciler: create Jobs from schedule, owner references
+- [x] Day 3: reconciler creates Jobs from schedule, owner references
 - [ ] Status conditions (Ready / Degraded) + events
 - [ ] Finalizer + cleanup of old backup Jobs (retention)
 - [ ] Validation webhook (cron syntax, retention bounds)
@@ -59,3 +59,54 @@ everyone must remember — so CI, not memory, has to enforce it. Pins follow
 the current scaffold line (controller-runtime v0.25.x against k8s.io
 v0.37.x, Go 1.26+); the k8s.io libraries move as a set and must be bumped
 together with controller-runtime.
+
+## Day 3: first side effect — one Job per slot, never two
+
+**Analogy:** a calendar assistant who books the room under a booking
+reference derived from the meeting time itself. Ask twice, from two
+desks, and you still get one room — the reference collides instead of
+double-booking.
+
+**Code:** when a cron slot falls due, the reconciler creates a batch
+Job named `<schedule>-<slot-unix-time>` with a controller owner
+reference (`ctrl.SetControllerReference`), a `schedule-uid` label, and
+the slot recorded in an annotation. `Owns(&batchv1.Job{})` routes Job
+completion back into reconcile, so `status.activeJobs` and
+`status.lastSuccessfulTime` stay fresh. The spec gained `image` +
+`args` (target and slot arrive as env vars) rather than a full
+PodSpec template. Unit tests cover the slot maths, name determinism
+and the owner reference — no cluster needed.
+
+Four decisions that matter in production:
+
+- **Deterministic names are the idempotency mechanism.** Reconcile is
+  level-triggered and may run any number of times on any replica;
+  converging on the same Job name turns `AlreadyExists` into success.
+  No lock, no "did I run this slot?" table to keep consistent.
+- **Missed slots have a grace window (1h), then they are gone.**
+  Controller down at 02:00, back at 02:40: run it. Back at 15:00: do
+  not backfill a stale backup into peak load. This is CronJob's
+  `startingDeadlineSeconds` idea, and a slot from before the
+  BackupSchedule was created never fires at all.
+- **Concurrency policy: Forbid.** A backup still running at the next
+  slot means slow or stuck; a second one against the same target
+  makes both slower and the artefacts ambiguous. Skip and retry next
+  slot — for backups, a skipped run beats two overlapping ones.
+- **Owner reference, same namespace, UID label.** Deleting the
+  schedule garbage-collects its Jobs for free. Cross-namespace owners
+  are silently ignored by the GC, and a name-based label would let a
+  recreated schedule adopt a dead predecessor's Jobs — hence UID.
+
+**When to use / when not to:** deterministic child names suit any
+operator whose children are per-slot or per-generation (backups,
+reports, migrations). They are the wrong tool when children are
+long-lived and mutated in place (a Deployment you keep patching) —
+there, server-side apply on a stable name is the pattern.
+
+**Production trade-off:** `image` + `args` keeps the CRD reviewable
+and every backup pod identically shaped (resources, restart policy,
+env), at the cost of flexibility — no sidecars or extra volumes until
+a real use case forces a template field. Finished Jobs also
+accumulate until the retention layer lands; that is deliberate
+sequencing, not an oversight, and the RBAC diff shows it: `create`
+arrived today, `delete` has not.

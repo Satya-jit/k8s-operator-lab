@@ -74,6 +74,10 @@ func (in *BackupScheduleList) DeepCopyObject() runtime.Object {
 func (in *BackupScheduleSpec) DeepCopyInto(out *BackupScheduleSpec) {
 	*out = *in
 	out.Target = in.Target
+	if in.Args != nil {
+		out.Args = make([]string, len(in.Args))
+		copy(out.Args, in.Args)
+	}
 }
 
 // DeepCopy returns a deep copy of the receiver.

@@ -1,7 +1,8 @@
 # Generated from the +kubebuilder:rbac markers on the reconciler.
-# Least privilege on purpose: no Jobs permissions yet — they arrive in the
-# same commit that starts creating Jobs, so the RBAC diff tells the story
-# of what the operator learned to do.
+# Least privilege on purpose: Jobs permissions arrived in the same commit
+# that started creating Jobs, and delete is still absent — it lands with
+# the retention layer, so the RBAC diff tells the story of what the
+# operator learned to do.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -16,3 +17,6 @@ rules:
   - apiGroups: [backup.platform.dev]
     resources: [backupschedules/finalizers]
     verbs: [update]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, get, list, watch]

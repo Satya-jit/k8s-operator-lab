@@ -40,8 +40,15 @@ spec:
               type: object
             spec:
               type: object
-              required: [schedule, target]
+              required: [image, schedule, target]
               properties:
+                args:
+                  type: array
+                  items:
+                    type: string
+                image:
+                  type: string
+                  minLength: 1
                 schedule:
                   type: string
                   minLength: 9

@@ -15,6 +15,20 @@ type BackupScheduleSpec struct {
 	// Target identifies the workload whose data is backed up.
 	Target BackupTarget `json:"target"`
 
+	// Image is the backup tool image the Job runs. Deliberately just an
+	// image + args, not a full PodSpec: the operator owns resources,
+	// restart policy and env, so every backup runs the same shape and
+	// the CRD stays reviewable. A template field can come later if a
+	// real use case (sidecars, volumes) demands it.
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+
+	// Args are passed to the backup image. Target kind/name and the
+	// scheduled time arrive as env vars (TARGET_KIND, TARGET_NAME,
+	// SCHEDULED_TIME), so args stay static per schedule.
+	// +optional
+	Args []string `json:"args,omitempty"`
+
 	// Retention is how many completed backup runs to keep. Older Jobs and
 	// their artefacts are pruned by the controller.
 	// +kubebuilder:validation:Minimum=1
