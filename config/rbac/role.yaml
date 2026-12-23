@@ -1,0 +1,18 @@
+# Generated from the +kubebuilder:rbac markers on the reconciler.
+# Least privilege on purpose: no Jobs permissions yet — they arrive in the
+# same commit that starts creating Jobs, so the RBAC diff tells the story
+# of what the operator learned to do.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: backupschedule-manager-role
+rules:
+  - apiGroups: [backup.platform.dev]
+    resources: [backupschedules]
+    verbs: [get, list, watch]
+  - apiGroups: [backup.platform.dev]
+    resources: [backupschedules/status]
+    verbs: [get, patch, update]
+  - apiGroups: [backup.platform.dev]
+    resources: [backupschedules/finalizers]
+    verbs: [update]
