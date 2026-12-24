@@ -8,7 +8,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 1: API design — `BackupSchedule` CRD types + sample manifest
 - [x] Day 2: manager + reconciler skeleton, generated CRD/RBAC manifests
 - [x] Day 3: reconciler creates Jobs from schedule, owner references
-- [ ] Status conditions (Ready / Degraded) + events
+- [x] Day 4: status conditions (Ready / Degraded) + events
 - [ ] Finalizer + cleanup of old backup Jobs (retention)
 - [ ] Validation webhook (cron syntax, retention bounds)
 - [ ] Conversion webhook v1alpha1 -> v1beta1
@@ -110,3 +110,55 @@ a real use case forces a template field. Finished Jobs also
 accumulate until the retention layer lands; that is deliberate
 sequencing, not an oversight, and the RBAC diff shows it: `create`
 arrived today, `delete` has not.
+
+## Day 4: Ready is not the opposite of Degraded
+
+**Analogy:** a delivery van's dashboard. "Ready" is the green light that
+says it'll leave on schedule without anyone pushing it. "Degraded" is the
+amber light that says something already went wrong. Both can be on at
+once — yesterday's delivery failed, tomorrow's still leaves on time — and
+neither light should come on just because the driver parked it on purpose.
+
+**Code:** `internal/controller/conditions.go` is a pure function from one
+reconcile's facts (suspended? cron parses? last Job failed?) to the two
+conditions, written with `meta.SetStatusCondition` so
+`lastTransitionTime` only moves when the status actually flips.
+`observedGeneration` is stamped on every condition, so a reader can tell
+"Ready for the spec I just applied" from "Ready for the old one". Events
+fire on transitions only: `BackupJobCreated` when a Job is created, a
+`Warning`/`InvalidSchedule` event the first time a broken cron string is
+seen. The RBAC diff tells the same story — `events: create, patch` arrived
+with this layer and not before. A `Ready` printcolumn puts the verdict in
+plain `kubectl get backupschedules`.
+
+Decisions worth stealing:
+
+- **Suspended is not degraded.** Ready=False with reason `Suspended`,
+  Degraded=False. Alerting on a deliberate pause trains people to ignore
+  the alert, and then they ignore the real one too.
+- **A failed Job degrades, it doesn't block.** Ready stays True because
+  the next slot fires on its own. And once a later backup succeeds, the
+  old failure stops counting — Degraded describes now, not history.
+- **Invalid cron wins over everything.** It's the one state that needs a
+  human edit before anything else can happen, so it owns both conditions
+  even if the schedule is also suspended.
+- **Reasons are API.** `InvalidSchedule`, `BackupFailed`, `Suspended`,
+  `ScheduleActive` live as constants in `api/v1alpha1`. Dashboards match
+  on these strings; renaming one is a breaking change, so they don't get
+  invented inline in the controller.
+
+**When to use / when not to:** two conditions is the right size for most
+operators. Add more only when a consumer (GitOps health checks, an
+alert) genuinely branches on them. A condition nobody reads is just
+status churn — and every status write that changes something re-triggers
+the watch, which is why the write-on-change guard from Day 2 now compares
+conditions too.
+
+**Production trade-off:** Events are best-effort and expire (an hour by
+default), so they're a `kubectl describe` convenience, never an audit
+log. Anything you must not lose belongs in metrics or a log pipeline.
+Conditions are the durable signal; events are the sticky note.
+
+Tested: `go vet ./...` and `go test ./...` — condition rules, transition
+time stability, plus the Day 3 slot/name/owner tests. Not tested against
+a real cluster yet; envtest is its own layer on the roadmap.

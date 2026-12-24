@@ -48,6 +48,20 @@ type BackupTarget struct {
 	Name string `json:"name"`
 }
 
+// Condition types and reasons. Reasons are part of the API: dashboards and
+// alerts match on them, so treat a rename like a breaking change.
+const (
+	// ConditionReady: the next backup will happen without human help.
+	ConditionReady = "Ready"
+	// ConditionDegraded: something is already wrong and worth a look.
+	ConditionDegraded = "Degraded"
+
+	ReasonScheduleActive  = "ScheduleActive"
+	ReasonSuspended       = "Suspended"
+	ReasonInvalidSchedule = "InvalidSchedule"
+	ReasonBackupFailed    = "BackupFailed"
+)
+
 // BackupScheduleStatus is written only by the controller.
 type BackupScheduleStatus struct {
 	// LastSuccessfulTime is when the last backup Job completed.
@@ -72,6 +86,7 @@ type BackupScheduleStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Last Success",type=date,JSONPath=`.status.lastSuccessfulTime`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 
 // BackupSchedule is the Schema for the backupschedules API.
 type BackupSchedule struct {

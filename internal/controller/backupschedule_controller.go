@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -41,14 +42,17 @@ const (
 
 // BackupScheduleReconciler reconciles a BackupSchedule object.
 //
-// Day 3 scope: the first side effect. When a cron slot falls due, create
-// exactly one backup Job for that slot — deterministic name, owner
-// reference, no duplicates however often reconcile runs — and mirror the
-// Jobs' state back into status. Retention/pruning is a later layer, so
-// finished Jobs accumulate for now (bounded by spec.retention later).
+// Day 4 scope: say how it's going. On top of Day 3's Job creation, the
+// reconciler now publishes Ready/Degraded conditions (see conditions.go)
+// and emits an Event when something actually changes, so `kubectl get`
+// and `kubectl describe` answer "is my backup OK?" without log-diving.
+// Retention/pruning is still a later layer.
 type BackupScheduleReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Recorder emits Events on transitions (Job created, schedule broken).
+	// Optional: nil in tests that don't care, guarded at every use.
+	Recorder record.EventRecorder
 	// Now is injectable so tests can pin the clock instead of sleeping.
 	Now func() time.Time
 }
@@ -57,6 +61,7 @@ type BackupScheduleReconciler struct {
 // +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -78,13 +83,17 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	active, lastSuccess := summariseJobs(jobs)
+	summary := summariseJobs(jobs)
 
 	if schedule.Spec.Suspend {
 		// Suspended means "keep the invite, cancel the reminders": clear
 		// the next run so `kubectl get` never promises a backup that
 		// won't happen. Running Jobs are left to finish.
-		return ctrl.Result{}, r.patchStatus(ctx, &schedule, nil, active, lastSuccess)
+		conditions := evaluateConditions(schedule.Status.Conditions, conditionInput{
+			Generation: schedule.Generation, Suspended: true, ActiveJobs: len(summary.active),
+			LastFailed: summary.lastFailed,
+		})
+		return ctrl.Result{}, r.patchStatus(ctx, &schedule, nil, summary, conditions)
 	}
 
 	parsed, err := cron.ParseStandard(schedule.Spec.Schedule)
@@ -92,17 +101,25 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// A bad cron string is a user error, not a transient failure.
 		// Returning the error would hot-loop with exponential backoff and
 		// bury the real problem; instead wait for the spec to change,
-		// which re-triggers reconcile via the watch. (Surfacing it as a
-		// Degraded condition is a later layer.)
+		// which re-triggers reconcile via the watch. It still surfaces
+		// as Ready=False / Degraded=True below, so nobody has to guess.
 		logger.Error(err, "invalid schedule, waiting for spec change", "schedule", schedule.Spec.Schedule)
-		return ctrl.Result{}, r.patchStatus(ctx, &schedule, nil, active, lastSuccess)
+		if conditionChanged(schedule.Status.Conditions, backupv1alpha1.ConditionDegraded, backupv1alpha1.ReasonInvalidSchedule) {
+			r.event(&schedule, corev1.EventTypeWarning, backupv1alpha1.ReasonInvalidSchedule,
+				"schedule %q is not a valid cron expression: %v", schedule.Spec.Schedule, err)
+		}
+		conditions := evaluateConditions(schedule.Status.Conditions, conditionInput{
+			Generation: schedule.Generation, ScheduleErr: err, ActiveJobs: len(summary.active),
+			LastFailed: summary.lastFailed,
+		})
+		return ctrl.Result{}, r.patchStatus(ctx, &schedule, nil, summary, conditions)
 	}
 
 	next := parsed.Next(now)
 
 	if due, ok := lastDue(parsed, now, missedGrace); ok &&
 		!due.Before(schedule.CreationTimestamp.Time) &&
-		len(active) == 0 {
+		len(summary.active) == 0 {
 		// Concurrency policy: Forbid, like CronJob. A backup still
 		// running when the next slot fires means the previous run is
 		// slow or stuck; piling a second one onto the same target
@@ -115,12 +132,18 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, err
 		}
 		if created {
-			active = append(active, jobName(schedule.Name, due))
-			sort.Strings(active)
+			summary.active = append(summary.active, jobName(schedule.Name, due))
+			sort.Strings(summary.active)
+			r.event(&schedule, corev1.EventTypeNormal, "BackupJobCreated",
+				"created backup Job %s for slot %s", jobName(schedule.Name, due), due.UTC().Format(time.RFC3339))
 		}
 	}
 
-	if err := r.patchStatus(ctx, &schedule, &next, active, lastSuccess); err != nil {
+	conditions := evaluateConditions(schedule.Status.Conditions, conditionInput{
+		Generation: schedule.Generation, ActiveJobs: len(summary.active),
+		LastFailed: summary.lastFailed, NextSchedule: &next,
+	})
+	if err := r.patchStatus(ctx, &schedule, &next, summary, conditions); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -268,25 +291,54 @@ func (r *BackupScheduleReconciler) listJobs(ctx context.Context, schedule *backu
 	return jobs.Items, nil
 }
 
-// summariseJobs folds Job state into the two status facts users ask
-// about: what is running now, and when did a backup last succeed.
-func summariseJobs(jobs []batchv1.Job) (active []string, lastSuccess *metav1.Time) {
+// jobSummary is the slice of Job state status actually mirrors.
+type jobSummary struct {
+	active      []string
+	lastSuccess *metav1.Time
+	// lastFailed is the newest failed Job's name, but only while it is
+	// newer than the last success. An old failure followed by a good run
+	// is history, not a current problem, so it must not keep Degraded on.
+	lastFailed string
+}
+
+// summariseJobs folds Job state into what users ask about: what is running
+// now, when did a backup last succeed, and is the latest word a failure?
+func summariseJobs(jobs []batchv1.Job) jobSummary {
+	var summary jobSummary
+	var lastFailure *metav1.Time
 	for i := range jobs {
 		job := &jobs[i]
 		if job.Status.Succeeded > 0 && job.Status.CompletionTime != nil {
-			if lastSuccess == nil || job.Status.CompletionTime.After(lastSuccess.Time) {
+			if summary.lastSuccess == nil || job.Status.CompletionTime.After(summary.lastSuccess.Time) {
 				t := *job.Status.CompletionTime
-				lastSuccess = &t
+				summary.lastSuccess = &t
 			}
 			continue
 		}
 		if jobFinished(job) {
+			// Failed Jobs carry no completion time guarantee across
+			// versions, so fall back to creation time for ordering.
+			failedAt := job.CreationTimestamp
+			for _, c := range job.Status.Conditions {
+				if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+					failedAt = c.LastTransitionTime
+				}
+			}
+			if lastFailure == nil || failedAt.After(lastFailure.Time) {
+				t := failedAt
+				lastFailure = &t
+				summary.lastFailed = job.Name
+			}
 			continue
 		}
-		active = append(active, job.Name)
+		summary.active = append(summary.active, job.Name)
 	}
-	sort.Strings(active)
-	return active, lastSuccess
+	if summary.lastSuccess != nil && lastFailure != nil &&
+		!lastFailure.After(summary.lastSuccess.Time) {
+		summary.lastFailed = ""
+	}
+	sort.Strings(summary.active)
+	return summary
 }
 
 func jobFinished(job *batchv1.Job) bool {
@@ -303,26 +355,55 @@ func jobFinished(job *batchv1.Job) bool {
 // actually changed. Unconditional status writes on every reconcile would
 // bump resourceVersion, re-trigger the watch, and self-sustain a hot
 // loop — the operator equivalent of a thermostat that heats the room it
-// measures.
-func (r *BackupScheduleReconciler) patchStatus(ctx context.Context, schedule *backupv1alpha1.BackupSchedule, next *time.Time, active []string, lastSuccess *metav1.Time) error {
+// measures. Conditions take part in the comparison; evaluateConditions
+// keeps their transition times stable, so an unchanged verdict compares
+// equal and stays unwritten.
+func (r *BackupScheduleReconciler) patchStatus(ctx context.Context, schedule *backupv1alpha1.BackupSchedule, next *time.Time, summary jobSummary, conditions []metav1.Condition) error {
 	var desiredNext *metav1.Time
 	if next != nil {
 		t := metav1.NewTime(*next)
 		desiredNext = &t
 	}
+	active := summary.active
 	if len(active) == 0 {
 		active = nil
 	}
 	if timesEqual(schedule.Status.NextScheduleTime, desiredNext) &&
-		timesEqual(schedule.Status.LastSuccessfulTime, lastSuccess) &&
-		slices.Equal(schedule.Status.ActiveJobs, active) {
+		timesEqual(schedule.Status.LastSuccessfulTime, summary.lastSuccess) &&
+		slices.Equal(schedule.Status.ActiveJobs, active) &&
+		conditionsEqual(schedule.Status.Conditions, conditions) {
 		return nil
 	}
 	patch := client.MergeFrom(schedule.DeepCopy())
 	schedule.Status.NextScheduleTime = desiredNext
-	schedule.Status.LastSuccessfulTime = lastSuccess
+	schedule.Status.LastSuccessfulTime = summary.lastSuccess
 	schedule.Status.ActiveJobs = active
+	schedule.Status.Conditions = conditions
 	return r.Status().Patch(ctx, schedule, patch)
+}
+
+func conditionsEqual(a, b []metav1.Condition) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Type != b[i].Type || a[i].Status != b[i].Status ||
+			a[i].Reason != b[i].Reason || a[i].Message != b[i].Message ||
+			a[i].ObservedGeneration != b[i].ObservedGeneration ||
+			!a[i].LastTransitionTime.Equal(&b[i].LastTransitionTime) {
+			return false
+		}
+	}
+	return true
+}
+
+// event is a nil-safe wrapper: tests construct the reconciler without a
+// recorder, and an Event must never be the reason a reconcile fails.
+func (r *BackupScheduleReconciler) event(schedule *backupv1alpha1.BackupSchedule, eventType, reason, format string, args ...any) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(schedule, eventType, reason, format, args...)
 }
 
 func timesEqual(a, b *metav1.Time) bool {
