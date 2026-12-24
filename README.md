@@ -13,7 +13,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [ ] Validation webhook (cron syntax, retention bounds)
 - [ ] Conversion webhook v1alpha1 -> v1beta1
 - [ ] envtest integration tests + CI
-- [ ] Helm chart + FluxCD deployment to homelab
+- [ ] Helm chart + Argo CD deployment to homelab
 
 ## Layout
 - `api/v1alpha1/` — CRD types
