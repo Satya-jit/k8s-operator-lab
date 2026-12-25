@@ -9,7 +9,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 2: manager + reconciler skeleton, generated CRD/RBAC manifests
 - [x] Day 3: reconciler creates Jobs from schedule, owner references
 - [x] Day 4: status conditions (Ready / Degraded) + events
-- [ ] Finalizer + cleanup of old backup Jobs (retention)
+- [x] Day 5: finalizer + cleanup of old backup Jobs (retention)
 - [ ] Validation webhook (cron syntax, retention bounds)
 - [ ] Conversion webhook v1alpha1 -> v1beta1
 - [ ] envtest integration tests + CI
@@ -162,3 +162,70 @@ Conditions are the durable signal; events are the sticky note.
 Tested: `go vet ./...` and `go test ./...` — condition rules, transition
 time stability, plus the Day 3 slot/name/owner tests. Not tested against
 a real cluster yet; envtest is its own layer on the roadmap.
+
+## Day 5: clean up after yourself
+
+**Analogy:** checking out of a hotel. The finalizer is the front desk
+holding your card until housekeeping confirms the room is empty.
+Retention is the same hotel only keeping the last few nights of
+security footage — older tapes get wiped, but never the one from the
+last night everything was fine.
+
+**Code:** first reconcile now just adds the
+`backup.platform.dev/finalizer` finalizer and requeues, before creating
+anything. On deletion, the controller deletes the schedule's Jobs
+(background propagation, so pods go too) and only removes the finalizer
+once the Job list comes back empty — a Job still terminating keeps the
+schedule alive. Retention lives in `internal/controller/retention.go`
+as a pure function: keep the newest `spec.retention` finished Jobs,
+never touch a running one, and always keep the newest successful run
+even if a flood of failures pushed it past the budget. Pruning runs on
+every path, suspended and broken-cron included, and leaves a
+`BackupJobsPruned` Event. The RBAC diff tells the story again: `delete`
+on Jobs and `update` on BackupSchedules arrived with this layer.
+
+Decisions worth stealing:
+
+- **Be honest about what a finalizer buys.** Owner references already
+  garbage-collect the Jobs, so the finalizer isn't load-bearing yet.
+  It buys order and proof — Jobs gone while the schedule is still
+  there to inspect — and it's the hook external cleanup (a snapshot, a
+  bucket prefix) hangs off later. If neither applies, skip it: a
+  finalizer whose controller is down stalls deletion until it's back.
+  It's a promise that someone is home.
+- **Retention counts, TTL ages.** `ttlSecondsAfterFinished` is the
+  obvious alternative and it's the wrong shape here: a schedule paused
+  for a month would lose its whole history to the clock. Keeping the
+  newest N finished runs means history survives pauses and only
+  shrinks when new runs replace it. CronJob's
+  `successfulJobsHistoryLimit` is the same idea.
+- **The last success is load-bearing.** `status.lastSuccessfulTime` is
+  derived from the Jobs, so pruning the newest success during a
+  failure flood would make the schedule forget it ever worked and
+  flip Degraded on for no real reason. Keeping retention+1 Jobs in
+  that case is cheaper than amnesia.
+- **Decide pure, delete in the reconciler.** `jobsToPrune` takes a
+  slice and returns names, so the tricky rules are table-testable
+  without a cluster. The fake-client tests cover the finalizer dance:
+  added first, held while Jobs terminate, released after.
+
+**When to use / when not to:** count-based retention suits anything
+whose history is the audit trail (backups, reports, migrations). If
+old objects are just clutter with no diagnostic value, TTL is less
+code. And don't add a finalizer "just in case" — every one is a new
+way for deletion to wedge, and `kubectl patch` to strip finalizers by
+hand is a rite of passage nobody enjoys.
+
+**Production trade-off:** pruning on every reconcile keeps the Job
+list bounded without a separate cron or TTL controller, at the cost
+of a delete call in the hot path when there's work to do — bounded by
+how far over budget you are, and idempotent if it repeats. The
+failure mode to watch is the opposite one: if pruning breaks, Jobs
+accumulate quietly, so the prune Event (and eventually a metric) is
+how you'd notice.
+
+Tested: `go vet ./...` and `go test ./...` — retention rules
+(newest-N, running Jobs untouched, last success survives a failure
+flood, retention 0 doesn't mean delete-everything) plus fake-client
+finalizer tests. Still not tested against a real cluster; envtest is
+its own layer on the roadmap.
