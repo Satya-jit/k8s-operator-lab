@@ -10,7 +10,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 3: reconciler creates Jobs from schedule, owner references
 - [x] Day 4: status conditions (Ready / Degraded) + events
 - [x] Day 5: finalizer + cleanup of old backup Jobs (retention)
-- [ ] Validation webhook (cron syntax, retention bounds)
+- [x] Day 6: validation webhook (cron syntax, retention bounds)
 - [ ] Conversion webhook v1alpha1 -> v1beta1
 - [ ] envtest integration tests + CI
 - [ ] Helm chart + Argo CD deployment to homelab
@@ -20,7 +20,8 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - `config/samples/` — example manifests
 - `cmd/` — manager entrypoint (cache, leader election, probes)
 - `internal/controller/` — reconciler
-- `config/crd/bases/`, `config/rbac/` — generated manifests, checked in for GitOps
+- `internal/webhook/` — validating admission webhook (rules + adapter)
+- `config/crd/bases/`, `config/rbac/`, `config/webhook/` — generated manifests, checked in for GitOps
 
 ## Day 2: the loop, before the side effects
 
@@ -229,3 +230,77 @@ Tested: `go vet ./...` and `go test ./...` — retention rules
 flood, retention 0 doesn't mean delete-everything) plus fake-client
 finalizer tests. Still not tested against a real cluster; envtest is
 its own layer on the roadmap.
+
+## Day 6: say no at the door
+
+**Analogy:** a bouncer with a checklist, standing where the calendar
+invites come in. Until now a broken invite got accepted, filed, and
+only failed later when the assistant tried to act on it — that's the
+`Degraded` condition from Day 4. The webhook moves the "no" to apply
+time, while the person who typed the typo is still looking at the
+terminal.
+
+**Code:** `internal/webhook/validation.go` is the rules, as a plain
+function over the spec: cron parses, retention within 1–90, image
+present and space-free, target kind/name set, no empty args. It
+returns every problem at once with field paths (`spec.schedule`,
+`spec.args[1]`), so one `kubectl apply` fixes everything instead of
+one field per round-trip. `backupschedule_webhook.go` is the thin
+adapter that speaks admission — create and spec-changing updates get
+validated, delete never does. The manager serves it by default
+(`--enable-webhooks`); `config/webhook/manifests.yaml` is the
+ValidatingWebhookConfiguration that points the API server at it, with
+the service namespace and CA bundle as placeholders until the Helm +
+cert-manager layer fills them in. Until then the code runs but nothing
+calls it, and a bad spec still lands as `Degraded` — sequencing, not
+an oversight.
+
+Decisions worth stealing:
+
+- **Same cron parser as the reconciler.** `cron.ParseStandard` in both
+  places, so admission and the controller can't disagree about what's
+  valid. That means `@daily` works, because the reconciler would run
+  it. Two parsers would eventually drift, and the failure mode is
+  awful: objects that apply cleanly and sit broken forever.
+- **Parses isn't enough — it has to fire.** `0 0 31 2 *` is February
+  31st. Valid syntax, never runs, backup silently doesn't exist. The
+  check asks the parser for the next fire time and rejects a zero
+  answer. This is the class of bug only a webhook (or CEL with real
+  effort) can catch; the CRD schema can't.
+- **Warn on silly, reject on broken.** A schedule firing every minute
+  is probably a typo, but maybe it's a tiny thing backed up often.
+  Admission warnings exist for exactly this: it applies, and kubectl
+  prints the raised eyebrow. Anything under a 15-minute gap warns.
+- **Never trap an object.** If the spec didn't change, the update
+  passes untouched — labels, finalizer add/remove, all of it. An
+  object created before the webhook with a bad spec must still be
+  deletable and fixable, not wedged. Delete is never validated at
+  all. And status writes don't even match the webhook rules
+  (`backupschedules/status` is a different resource), so the
+  controller keeps reporting while the webhook is down.
+- **Rules and adapter stay separate.** The rules take a spec and a
+  clock and return field errors; no AdmissionReview faking in tests.
+  The adapter is thirty lines of translation. When the conversion
+  webhook lands, it reuses the same rules instead of growing a second
+  copy.
+
+**When to use / when not to:** a webhook earns its keep when validity
+needs real logic — parsing, cross-field rules, "does this ever fire".
+For plain bounds and lengths, CRD schema validation (or CEL rules in
+the CRD) is cheaper: no server to run, no certs to rotate, no new way
+for writes to fail. Retention bounds are in both here on purpose, but
+if that were the only rule, the webhook wouldn't exist.
+
+**Production trade-off:** `failurePolicy: Fail` means a broken webhook
+deployment blocks spec edits until it's fixed. That's the honest
+price of fail-closed validation — the alternative, `Ignore`, quietly
+accepts garbage exactly when something's already wrong. It also means
+the webhook is now on the write path's critical path: it has to be
+fast, boring, and up before anyone applies anything, which is why the
+rules do no I/O. No lookups, no client calls, just the spec in hand.
+
+Tested: `gofmt`, `go vet ./...`, `go test ./...` — table-driven rule
+tests (never-firing cron, bounds, empty args, everything-wrong-at-once)
+plus adapter tests for create, spec-changing update, metadata-only
+update on a broken object, and delete. Not tested against a real API
+server yet; that needs certs and envtest, both still on the roadmap.

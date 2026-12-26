@@ -48,6 +48,14 @@ type BackupTarget struct {
 	Name string `json:"name"`
 }
 
+// Retention bounds. The kubebuilder markers on Spec.Retention say the
+// same numbers for the CRD schema — markers can't reference constants,
+// so change both together. The webhook checks against these.
+const (
+	MinRetention = 1
+	MaxRetention = 90
+)
+
 // FinalizerName holds the BackupSchedule around until the controller
 // has deleted its Jobs itself. The name is API too: renaming it strands
 // every object carrying the old one.
