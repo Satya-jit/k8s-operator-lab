@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	backupv1alpha1 "github.com/Satya-jit/k8s-operator-lab/api/v1alpha1"
@@ -42,11 +43,10 @@ const (
 
 // BackupScheduleReconciler reconciles a BackupSchedule object.
 //
-// Day 4 scope: say how it's going. On top of Day 3's Job creation, the
-// reconciler now publishes Ready/Degraded conditions (see conditions.go)
-// and emits an Event when something actually changes, so `kubectl get`
-// and `kubectl describe` answer "is my backup OK?" without log-diving.
-// Retention/pruning is still a later layer.
+// Day 5 scope: clean up after yourself. A finalizer holds the schedule
+// until its Jobs are deleted in order, and retention pruning (see
+// retention.go) stops finished Jobs piling up forever. Conditions and
+// Events from Day 4 still say how it's going.
 type BackupScheduleReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -57,10 +57,10 @@ type BackupScheduleReconciler struct {
 	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules,verbs=get;list;watch
+// +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=backup.platform.dev,resources=backupschedules/finalizers,verbs=update
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -68,8 +68,9 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	var schedule backupv1alpha1.BackupSchedule
 	if err := r.Get(ctx, req.NamespacedName, &schedule); err != nil {
-		// Deleted between enqueue and reconcile is normal, not an error:
-		// the owner reference garbage-collects the Jobs for us.
+		// Gone between enqueue and reconcile is normal, not an error.
+		// If it had our finalizer, handleDeletion already ran before
+		// the object could actually disappear.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -79,7 +80,29 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	now = now.UTC()
 
+	if !schedule.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.handleDeletion(ctx, &schedule)
+	}
+	if controllerutil.AddFinalizer(&schedule, backupv1alpha1.FinalizerName) {
+		// First sight of this schedule: register the finalizer before
+		// creating anything, then requeue. Doing the rest of the
+		// reconcile on a stale resourceVersion invites conflicts for
+		// no benefit — the watch fires again straight away.
+		if err := r.Update(ctx, &schedule); err != nil {
+			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
+
 	jobs, err := r.listJobs(ctx, &schedule)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// Housekeeping runs on every path, suspended and broken-cron
+	// included: pausing a schedule shouldn't freeze its old Jobs in
+	// place forever. Prune before summarising so status never points
+	// at a Job we just deleted.
+	jobs, err = r.pruneJobs(ctx, &schedule, jobs)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -160,6 +183,88 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		wait = 0
 	}
 	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// handleDeletion runs while the schedule is terminating. The owner
+// reference would garbage-collect the Jobs anyway, so be honest about
+// what the finalizer buys: order and proof. Jobs (and their pods) go
+// first, while the schedule still exists to be looked at, and the
+// finalizer only comes off once they're actually gone. The day an
+// external artefact needs cleaning up — a snapshot, a bucket prefix —
+// this is the hook it hangs off, and by then the pattern is proven.
+//
+// The cost is real too: if this controller is down, deletion stalls
+// until it's back. A finalizer is a promise that someone is home.
+func (r *BackupScheduleReconciler) handleDeletion(ctx context.Context, schedule *backupv1alpha1.BackupSchedule) error {
+	if !controllerutil.ContainsFinalizer(schedule, backupv1alpha1.FinalizerName) {
+		return nil // not ours to hold up
+	}
+	jobs, err := r.listJobs(ctx, schedule)
+	if err != nil {
+		return err
+	}
+	for i := range jobs {
+		if err := r.deleteJob(ctx, &jobs[i]); err != nil {
+			return err
+		}
+	}
+	// Jobs deleted above may still be terminating (pods shutting
+	// down). Removing the finalizer now would let the schedule vanish
+	// while its Jobs linger — exactly what the finalizer exists to
+	// prevent. Wait for the list to come back empty; Owns() requeues
+	// us as each Job disappears.
+	if len(jobs) > 0 {
+		return nil
+	}
+	controllerutil.RemoveFinalizer(schedule, backupv1alpha1.FinalizerName)
+	if err := r.Update(ctx, schedule); err != nil {
+		return fmt.Errorf("remove finalizer: %w", err)
+	}
+	return nil
+}
+
+// pruneJobs deletes finished Jobs beyond spec.retention and returns
+// the survivors. Which Jobs go is retention.go's decision; this is
+// just the doing, plus one Event so `kubectl describe` shows the
+// housekeeping happened.
+func (r *BackupScheduleReconciler) pruneJobs(ctx context.Context, schedule *backupv1alpha1.BackupSchedule, jobs []batchv1.Job) ([]batchv1.Job, error) {
+	prune := jobsToPrune(jobs, schedule.Spec.Retention)
+	if len(prune) == 0 {
+		return jobs, nil
+	}
+	doomed := make(map[string]bool, len(prune))
+	for _, name := range prune {
+		doomed[name] = true
+	}
+	kept := make([]batchv1.Job, 0, len(jobs)-len(prune))
+	for i := range jobs {
+		if !doomed[jobs[i].Name] {
+			kept = append(kept, jobs[i])
+			continue
+		}
+		if err := r.deleteJob(ctx, &jobs[i]); err != nil {
+			return nil, err
+		}
+	}
+	r.event(schedule, corev1.EventTypeNormal, "BackupJobsPruned",
+		"pruned %d finished backup Job(s), keeping the newest %d", len(prune), schedule.Spec.Retention)
+	return kept, nil
+}
+
+// deleteJob deletes one Job with background propagation, so its pods
+// go with it. The API default is orphaning for some object types,
+// which would leave backup pods running with no Job to own them —
+// the exact mess cleanup is supposed to prevent. Already-gone is
+// success: reconcile is level-triggered and may repeat itself.
+func (r *BackupScheduleReconciler) deleteJob(ctx context.Context, job *batchv1.Job) error {
+	propagation := metav1.DeletePropagationBackground
+	if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &propagation}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("delete backup job %s: %w", job.Name, err)
+	}
+	return nil
 }
 
 // lastDue returns the most recent cron fire time in (now-grace, now], if

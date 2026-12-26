@@ -48,6 +48,11 @@ type BackupTarget struct {
 	Name string `json:"name"`
 }
 
+// FinalizerName holds the BackupSchedule around until the controller
+// has deleted its Jobs itself. The name is API too: renaming it strands
+// every object carrying the old one.
+const FinalizerName = "backup.platform.dev/finalizer"
+
 // Condition types and reasons. Reasons are part of the API: dashboards and
 // alerts match on them, so treat a rename like a breaking change.
 const (
