@@ -21,6 +21,7 @@ import (
 
 	backupv1alpha1 "github.com/Satya-jit/k8s-operator-lab/api/v1alpha1"
 	"github.com/Satya-jit/k8s-operator-lab/internal/controller"
+	"github.com/Satya-jit/k8s-operator-lab/internal/webhook"
 )
 
 var scheme = runtime.NewScheme()
@@ -32,11 +33,18 @@ func init() {
 
 func main() {
 	var metricsAddr, probeAddr string
-	var leaderElect bool
+	var leaderElect, enableWebhooks bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "address the metrics endpoint binds to")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "address the probe endpoint binds to")
 	flag.BoolVar(&leaderElect, "leader-elect", false,
 		"enable leader election so only one replica reconciles; required in production, off for local kind runs")
+	// Defaults on, and that's deliberate: a validation webhook that
+	// silently isn't running is worse than one that fails to start.
+	// The webhook server needs TLS certs (cert-manager in a cluster);
+	// for a local run without them, pass --enable-webhooks=false and
+	// know that bad specs will only surface as Degraded conditions.
+	flag.BoolVar(&enableWebhooks, "enable-webhooks", true,
+		"serve the validating admission webhook; needs TLS certs, disable only for local runs")
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
@@ -61,6 +69,13 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BackupSchedule")
 		os.Exit(1)
+	}
+
+	if enableWebhooks {
+		if err := (&webhook.BackupScheduleValidator{}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to set up webhook", "webhook", "BackupSchedule")
+			os.Exit(1)
+		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
