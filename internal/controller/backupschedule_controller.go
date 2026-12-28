@@ -53,6 +53,9 @@ type BackupScheduleReconciler struct {
 	// Recorder emits Events on transitions (Job created, schedule broken).
 	// Optional: nil in tests that don't care, guarded at every use.
 	Recorder record.EventRecorder
+	// Metrics counts fleet-level facts (Jobs created/pruned, invalid
+	// specs). Optional: nil means noop, same deal as Recorder.
+	Metrics Metrics
 	// Now is injectable so tests can pin the clock instead of sleeping.
 	Now func() time.Time
 }
@@ -128,6 +131,11 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// as Ready=False / Degraded=True below, so nobody has to guess.
 		logger.Error(err, "invalid schedule, waiting for spec change", "schedule", schedule.Spec.Schedule)
 		if conditionChanged(schedule.Status.Conditions, backupv1alpha1.ConditionDegraded, backupv1alpha1.ReasonInvalidSchedule) {
+			// Count transitions, not reconciles. A broken schedule
+			// reconciles on every resync; counting those would make
+			// the metric mean "how long has it been broken", which
+			// the condition's transition time already says.
+			r.metrics().InvalidSchedule()
 			r.event(&schedule, corev1.EventTypeWarning, backupv1alpha1.ReasonInvalidSchedule,
 				"schedule %q is not a valid cron expression: %v", schedule.Spec.Schedule, err)
 		}
@@ -155,6 +163,7 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, err
 		}
 		if created {
+			r.metrics().JobCreated()
 			summary.active = append(summary.active, jobName(schedule.Name, due))
 			sort.Strings(summary.active)
 			r.event(&schedule, corev1.EventTypeNormal, "BackupJobCreated",
@@ -246,6 +255,7 @@ func (r *BackupScheduleReconciler) pruneJobs(ctx context.Context, schedule *back
 			return nil, err
 		}
 	}
+	r.metrics().JobsPruned(len(prune))
 	r.event(schedule, corev1.EventTypeNormal, "BackupJobsPruned",
 		"pruned %d finished backup Job(s), keeping the newest %d", len(prune), schedule.Spec.Retention)
 	return kept, nil
@@ -500,6 +510,16 @@ func conditionsEqual(a, b []metav1.Condition) bool {
 		}
 	}
 	return true
+}
+
+// metrics returns the wired recorder, or a noop. Callers never
+// nil-check; observability shouldn't sprinkle conditionals through
+// the reconcile path.
+func (r *BackupScheduleReconciler) metrics() Metrics {
+	if r.Metrics == nil {
+		return noopMetrics{}
+	}
+	return r.Metrics
 }
 
 // event is a nil-safe wrapper: tests construct the reconciler without a
