@@ -11,6 +11,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 4: status conditions (Ready / Degraded) + events
 - [x] Day 5: finalizer + cleanup of old backup Jobs (retention)
 - [x] Day 6: validation webhook (cron syntax, retention bounds)
+- [x] Day 7: Prometheus metrics (Jobs created/pruned, invalid specs)
 - [ ] Conversion webhook v1alpha1 -> v1beta1
 - [ ] envtest integration tests + CI
 - [ ] Helm chart + Argo CD deployment to homelab
@@ -21,6 +22,7 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - `cmd/` — manager entrypoint (cache, leader election, probes)
 - `internal/controller/` — reconciler
 - `internal/webhook/` — validating admission webhook (rules + adapter)
+- `internal/controller/metrics.go` — fleet counters behind a small interface
 - `config/crd/bases/`, `config/rbac/`, `config/webhook/` — generated manifests, checked in for GitOps
 
 ## Day 2: the loop, before the side effects
@@ -304,3 +306,70 @@ tests (never-firing cron, bounds, empty args, everything-wrong-at-once)
 plus adapter tests for create, spec-changing update, metadata-only
 update on a broken object, and delete. Not tested against a real API
 server yet; that needs certs and envtest, both still on the roadmap.
+
+## Day 7: count the fleet, not the schedule
+
+**Analogy:** a bus depot's whiteboard. Conditions and Events are the
+notes on one bus — "route 12 is late, driver called in sick". Metrics
+are the tally at the top of the board: buses dispatched today, buses
+retired, routes that couldn't run. You don't write every bus's number
+in the tally; you count. The tally is how you notice "dispatches
+dropped by half since Tuesday" without reading every note.
+
+**Code:** `internal/controller/metrics.go` defines a three-method
+`Metrics` interface — `JobCreated`, `JobsPruned(n)`, `InvalidSchedule`
+— and a Prometheus implementation registering
+`backupschedule_jobs_created_total`, `backupschedule_jobs_pruned_total`
+and `backupschedule_invalid_schedule_total` on controller-runtime's
+registry, so they land on the same `/metrics` endpoint as the built-in
+reconcile metrics. The reconciler calls the interface; nil means noop,
+same as the Event recorder. Registration happens explicitly in `main`
+before the controller starts, not in an `init()`.
+
+Decisions worth stealing:
+
+- **No schedule name or namespace labels.** Every label value is a new
+  time series, and schedule names are unbounded user input. A few
+  hundred schedules turns into a cardinality bill and a slow
+  Prometheus. Per-schedule questions already have answers: conditions
+  for state, Events for history. Metrics are for fleet questions —
+  creation rate, pruning keeping up, invalid specs spiking after a
+  deploy.
+- **Count transitions, not reconciles.** A broken cron reconciles on
+  every resync. Counting each look would make
+  `invalid_schedule_total` mean "resync frequency times broken
+  schedules". It increments only when the Degraded condition flips to
+  `InvalidSchedule`, the same trigger as the Warning Event — and a
+  test pins that two reconciles count once.
+- **The interface earns its place.** Tests assert counting with a fake
+  recorder instead of scraping a registry, and the reconciler doesn't
+  import Prometheus. But it's three methods, not a metrics framework —
+  the day a second backend shows up, it can grow.
+- **Duplicate registration fails at startup.** Two recorders on one
+  registry would double-count silently. `main` exits instead. Running
+  with quietly wrong numbers is worse than not running; dashboards
+  people trust are the whole product here.
+- **Metric names are API.** The `_total` suffix and subsystem prefix
+  follow Prometheus convention, and renaming later breaks every alert
+  and dashboard referencing them — same rule as condition reasons from
+  Day 4.
+
+**When to use / when not to:** counters like these suit anything with a
+rate worth alerting on — creations stopping, errors spiking. They are
+the wrong tool for "when did schedule X last succeed": that's status,
+already written, queryable per object. A gauge per schedule is how
+operators end up as the top cardinality offender in someone else's
+Prometheus.
+
+**Production trade-off:** three counters won't tell you a backup is
+*late*, only that creations stopped fleet-wide. The alert that
+actually matters — a schedule whose last success is older than its
+period plus slack — needs either a per-schedule gauge (cardinality,
+see above) or an external check reading status conditions, e.g. a
+kube-state-metrics custom resource state config. That's a deliberate
+next layer, not something to smuggle into a label.
+
+Tested: `gofmt`, `go vet ./...`, `go test ./...` — counter values
+through a fresh registry, duplicate registration failing, noop safety,
+and the transition-only counting rule against the fake client. Not
+scraped by a real Prometheus yet; that arrives with the Helm chart.

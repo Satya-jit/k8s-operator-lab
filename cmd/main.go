@@ -62,10 +62,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Register before the controller starts reconciling, so the
+	// first Job created is counted. Failing here is right: running
+	// with silently missing metrics is worse than not running.
+	recorder, err := controller.DefaultMetrics()
+	if err != nil {
+		setupLog.Error(err, "unable to register metrics")
+		os.Exit(1)
+	}
+
 	if err := (&controller.BackupScheduleReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("backupschedule-controller"),
+		Metrics:  recorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BackupSchedule")
 		os.Exit(1)

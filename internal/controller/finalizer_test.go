@@ -26,7 +26,13 @@ func fakeReconciler(t *testing.T, objects ...client.Object) (*BackupScheduleReco
 	if err := batchv1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add batch scheme: %v", err)
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	// WithStatusSubresource matters: without it the fake client treats
+	// a status patch as a whole-object update and the reconciler's
+	// patchStatus fails with NotFound. A real API server has the
+	// subresource, so the fake should too.
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&backupv1alpha1.BackupSchedule{}).
+		WithObjects(objects...).Build()
 	return &BackupScheduleReconciler{Client: c, Scheme: scheme}, c
 }
 
