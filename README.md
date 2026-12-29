@@ -12,12 +12,14 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 5: finalizer + cleanup of old backup Jobs (retention)
 - [x] Day 6: validation webhook (cron syntax, retention bounds)
 - [x] Day 7: Prometheus metrics (Jobs created/pruned, invalid specs)
-- [ ] Conversion webhook v1alpha1 -> v1beta1
+- [x] Day 8: v1beta1 types + lossless conversion (hub/spoke)
+- [ ] Register conversion webhook, flip storage version, migrate stored objects
 - [ ] envtest integration tests + CI
 - [ ] Helm chart + Argo CD deployment to homelab
 
 ## Layout
-- `api/v1alpha1/` — CRD types
+- `api/v1alpha1/` — CRD types (storage version, for now) + conversion to the hub
+- `api/v1beta1/` — the hub version: grouped spec, `paused` not `suspend`
 - `config/samples/` — example manifests
 - `cmd/` — manager entrypoint (cache, leader election, probes)
 - `internal/controller/` — reconciler
@@ -373,3 +375,65 @@ Tested: `gofmt`, `go vet ./...`, `go test ./...` — counter values
 through a fresh registry, duplicate registration failing, noop safety,
 and the transition-only counting rule against the fake client. Not
 scraped by a real Prometheus yet; that arrives with the Helm chart.
+
+## Day 8: a second version, without losing anything
+
+**Analogy:** reprinting a form with the boxes rearranged. The new form
+groups "what runs" and "how long we keep it" into their own sections,
+and renames a confusing checkbox. Every answer on the old form still
+has a box on the new one — and someone has to prove that, field by
+field, before the new form goes out.
+
+**Code:** `api/v1beta1/` is the hub version. `image`/`args` group under
+`spec.backup`, the bare `retention: 14` becomes
+`spec.retention.keepLast: 14`, and `suspend` becomes `paused`.
+`api/v1alpha1/conversion.go` implements controller-runtime's
+`Convertible` interface (`ConvertTo`/`ConvertFrom` the hub), copying
+spec, status and metadata. DeepCopy for the new package came from
+`make generate`, same pinned controller-gen as everything else.
+
+Decisions worth stealing:
+
+- **Hub and spoke, not pairwise.** With two versions it hardly matters.
+  With four, pairwise conversion is twelve functions that all drift;
+  hub/spoke is six, and every path goes through the one shape you'd
+  design today. The hub should be that shape, not the oldest version
+  still sitting in etcd.
+- **Lossless or it's a bug.** Conversion that silently drops a field
+  doesn't error — the user just finds their retention changed after an
+  upgrade. So the round-trip test compares the whole object, status
+  and metadata included. The day a field exists in only one version,
+  it needs a stash (usually an annotation) and this test is where
+  that gets proven.
+- **Status converts too.** Conditions vanishing on a version bump
+  looks exactly like the operator forgetting everything it knew.
+  Cheap to copy, expensive to debug if you don't.
+- **No aliasing.** Converted slices and label maps are copies, and a
+  test mutates the converted object to prove the original doesn't
+  move. Conversion runs in the API server's request path; shared
+  backing arrays there are a race waiting for a busy day.
+- **Types first, webhook later.** This PR does not register a
+  conversion webhook or touch the CRD's storage version. v1alpha1 is
+  still what's stored. Splitting it this way means the risky part —
+  flipping storage and migrating stored objects — gets its own diff
+  with the conversion already tested.
+
+**When to use / when not to:** add a version when the shape itself is
+wrong — flat fields that should group, a name users keep misreading.
+Don't bump a version to add an optional field; that's what optional
+fields are for, and every version you serve is a version you convert,
+test and eventually migrate people off.
+
+**Production trade-off:** serving two versions doubles the surface
+every future change has to think about until v1alpha1 can be dropped,
+and dropping it means waiting until no stored objects remain at that
+version — a migration job, not a delete key. That's the real price of
+renaming `suspend`, and it's only worth paying before the API has
+users you can't coordinate with.
+
+Tested: `make generate` (pinned controller-gen v0.22.0), `gofmt`,
+`go vet ./...`, `go test ./...` — round-trip losslessness, no-aliasing
+and empty-object conversion, plus the existing controller and webhook
+suites. Not tested: an actual conversion webhook against a real API
+server. That needs the CRD to serve both versions, which is the next
+layer.
