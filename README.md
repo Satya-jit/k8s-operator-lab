@@ -516,3 +516,33 @@ until the webhook Service and CA bundle are real, applying this CRD
 as-is would break cross-version reads. Sequencing, again: the code
 and manifests are ready together, the deployment layer fills in the
 placeholders.
+
+## Status: paused here (30 Dec 2026)
+
+Nine days in, this is where the operator stops for now. What exists
+is a working `BackupSchedule` controller built one layer at a time:
+API design, the reconcile loop, deterministic Job creation, status
+conditions and events, finalizer plus retention, a validating
+webhook, Prometheus metrics, and a second served version (v1beta1)
+with lossless conversion while v1alpha1 stays the storage version.
+
+The lessons that stuck are the sequencing ones. Idempotency came
+from deterministic names, not locks. Status had to be written only
+on change or the controller hot-looped against itself. Serving a
+new version turned out to be three separate switches — served, hub,
+storage — and moving them one at a time is what keeps an API change
+boring. Every layer also showed up in the RBAC diff, which is a
+decent way to review an operator: if the permissions do not match
+the story, the story is wrong.
+
+If this resumes, the order is already set:
+
+1. Flip the storage version to v1beta1 and migrate stored objects.
+2. envtest integration tests against a real API server, plus CI.
+3. Helm chart, then deploy to the homelab with Argo CD and let it
+   back up something real.
+
+Honest limits as it stands: unit and fake-client tests only, no
+real cluster yet, and the webhook and conversion endpoints need
+real certificates and a Service before the CRD is safe to apply
+anywhere. That is the next layer's job, whenever it happens.
