@@ -19,8 +19,12 @@ type BackupScheduleSpec struct {
 	// Backup is the tool that runs.
 	Backup BackupConfig `json:"backup"`
 
-	// Retention is how much history to keep.
-	Retention RetentionPolicy `json:"retention"`
+	// Retention is how much history to keep. Optional as a whole:
+	// leave it out and the default below fills it in, same as
+	// v1alpha1's bare retention defaulting to 7.
+	// +optional
+	// +kubebuilder:default={"keepLast":7}
+	Retention RetentionPolicy `json:"retention,omitempty"`
 
 	// Paused stops new runs without deleting the object.
 	// +optional
@@ -74,6 +78,9 @@ func (*BackupSchedule) Hub() {}
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
+// +kubebuilder:printcolumn:name="Last Success",type=date,JSONPath=`.status.lastSuccessfulTime`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 
 // BackupSchedule is the Schema for the backupschedules API.
 type BackupSchedule struct {

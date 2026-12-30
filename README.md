@@ -13,13 +13,14 @@ Building one real Kubernetes operator, layer by layer, as a daily learning pract
 - [x] Day 6: validation webhook (cron syntax, retention bounds)
 - [x] Day 7: Prometheus metrics (Jobs created/pruned, invalid specs)
 - [x] Day 8: v1beta1 types + lossless conversion (hub/spoke)
-- [ ] Register conversion webhook, flip storage version, migrate stored objects
+- [x] Day 9: serve v1beta1 + conversion webhook (storage still v1alpha1)
+- [ ] Flip storage version to v1beta1, migrate stored objects
 - [ ] envtest integration tests + CI
 - [ ] Helm chart + Argo CD deployment to homelab
 
 ## Layout
 - `api/v1alpha1/` — CRD types (storage version, for now) + conversion to the hub
-- `api/v1beta1/` — the hub version: grouped spec, `paused` not `suspend`
+- `api/v1beta1/` — the hub version: grouped spec, `paused` not `suspend`, served since Day 9
 - `config/samples/` — example manifests
 - `cmd/` — manager entrypoint (cache, leader election, probes)
 - `internal/controller/` — reconciler
@@ -437,3 +438,81 @@ and empty-object conversion, plus the existing controller and webhook
 suites. Not tested: an actual conversion webhook against a real API
 server. That needs the CRD to serve both versions, which is the next
 layer.
+
+## Day 9: serve the new version, store the old one
+
+**Analogy:** a bank that starts accepting the new form at the counter
+while the vault still files the old one. Every new-form deposit gets
+transcribed into the old format before it's filed, and every
+withdrawal gets transcribed back. If the transcription is wrong, you
+find out while the vault format hasn't changed yet — the cheap time
+to find out.
+
+**Code:** the CRD now serves both versions. v1beta1 is
+`served: true, storage: false`; v1alpha1 keeps `storage: true`
+(`+kubebuilder:storageversion` on the type, so regeneration agrees).
+`spec.conversion` points at the manager's `/convert` endpoint, which
+controller-runtime registers once both versions are in the scheme and
+it can see the hub/spoke pair from Day 8 — `cmd/main.go` now adds
+v1beta1 to the scheme, and that one line is load-bearing. There's
+also a second validating webhook for v1beta1, reusing the same rules
+with field paths rewritten to the v1beta1 spelling
+(`spec.backup.image`, `spec.retention.keepLast`).
+
+Decisions worth stealing:
+
+- **Served, hub and storage are three different switches.** Served
+  is what clients may ask for. Hub is the Go type conversion passes
+  through. Storage is the one version written to etcd. They usually
+  end up aligned, but moving them one at a time is how you avoid a
+  flag day: today only "served" moved.
+- **A second served version is a second front door.** With only the
+  v1alpha1 validator registered, applying a broken v1beta1 manifest
+  would skip every rule from Day 6. Serving a version means
+  validating it, with errors naming the fields in *that* version's
+  manifest — `spec.image` in a v1beta1 error sends the user hunting
+  for a field they never typed.
+- **Conversion has no Ignore.** A validating webhook can be
+  `failurePolicy: Ignore` if you're feeling brave. Conversion can't:
+  if `/convert` is unreachable, cross-version reads and writes fail
+  with a 500 from the API server. The manager just became part of
+  the read path for this resource, which raises the bar on its
+  availability — replicas and a PDB stop being nice-to-haves the
+  day the Helm chart lands.
+- **`strategy: None` would have been a lie.** None means "same shape,
+  different label" and the API server just relabels. Our shapes
+  genuinely differ, so None would serve v1alpha1-shaped objects
+  claiming to be v1beta1. Webhook conversion is the only honest
+  option once fields move.
+- **Retention defaults in both spellings.** v1beta1's `retention` is
+  optional as a whole with a `{"keepLast": 7}` CRD default, matching
+  v1alpha1's bare `retention: 7`. Without that, the new version
+  would be stricter than the old one for no reason anyone chose.
+
+**When to use / when not to:** serve the new version before flipping
+storage whenever the API has users you can't coordinate with — it
+lets clients migrate at their own pace while conversion traffic
+proves itself. If it's still just you and a homelab, this staging
+is ceremony; flip storage in the same change and move on. The
+ceremony is the lesson here, not a rule.
+
+**Production trade-off:** until storage flips, every v1beta1 write
+converts down and every read converts up, so the webhook is on the
+hot path for the new version and a conversion bug corrupts intent
+silently in both directions. That's still the right order — the
+alternative is flipping storage first and discovering the bug with
+the stored objects already in the new shape and no clean way back.
+
+Tested: `gofmt`, `go vet ./...`, `go test ./...` — new v1beta1
+validator tests (same broken spec rejected with v1beta1 field paths,
+metadata-only update passes, delete never blocks) plus the existing
+suites. `make manifests` run in a scratch copy with the pinned
+controller-gen v0.22.0 confirmed the generated CRD agrees on
+served/storage, required fields and the retention default; the
+checked-in CRD keeps its condensed form and the conversion block is
+hand-maintained, since controller-gen doesn't emit it. Not tested
+against a real API server — that still needs certs and envtest, and
+until the webhook Service and CA bundle are real, applying this CRD
+as-is would break cross-version reads. Sequencing, again: the code
+and manifests are ready together, the deployment layer fills in the
+placeholders.

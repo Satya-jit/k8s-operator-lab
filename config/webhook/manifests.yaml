@@ -1,5 +1,6 @@
-# Points the API server at the manager's validating webhook. Shape
-# follows what controller-gen generates from the kubebuilder marker in
+# Points the API server at the manager's validating webhooks, one
+# per served version. Shape follows what controller-gen generates
+# from the kubebuilder markers in
 # internal/webhook/backupschedule_webhook.go (`make manifests`
 # regenerates it). Two things are placeholders until the Helm +
 # cert-manager layer lands: the service namespace and the caBundle,
@@ -30,5 +31,24 @@ webhooks:
     rules:
       - apiGroups: [backup.platform.dev]
         apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [backupschedules]
+  # Same rules, v1beta1 spelling. Without this entry, applying the
+  # hub version would skip validation entirely — serving a second
+  # version means validating a second version.
+  - name: vbackupschedule-v1beta1.kb.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    clientConfig:
+      service:
+        name: webhook-service
+        namespace: system # placeholder: operator namespace
+        path: /validate-backup-platform-dev-v1beta1-backupschedule
+        port: 443
+      # caBundle: filled in by cert-manager
+    rules:
+      - apiGroups: [backup.platform.dev]
+        apiVersions: [v1beta1]
         operations: [CREATE, UPDATE]
         resources: [backupschedules]

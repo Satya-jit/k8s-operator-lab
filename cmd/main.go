@@ -20,6 +20,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	backupv1alpha1 "github.com/Satya-jit/k8s-operator-lab/api/v1alpha1"
+	backupv1beta1 "github.com/Satya-jit/k8s-operator-lab/api/v1beta1"
 	"github.com/Satya-jit/k8s-operator-lab/internal/controller"
 	"github.com/Satya-jit/k8s-operator-lab/internal/webhook"
 )
@@ -29,6 +30,10 @@ var scheme = runtime.NewScheme()
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(backupv1alpha1.AddToScheme(scheme))
+	// Both versions in one scheme is what lets controller-runtime
+	// find the hub/spoke pair and register /convert. Leave v1beta1
+	// out and the conversion webhook silently never registers.
+	utilruntime.Must(backupv1beta1.AddToScheme(scheme))
 }
 
 func main() {
@@ -44,7 +49,7 @@ func main() {
 	// for a local run without them, pass --enable-webhooks=false and
 	// know that bad specs will only surface as Degraded conditions.
 	flag.BoolVar(&enableWebhooks, "enable-webhooks", true,
-		"serve the validating admission webhook; needs TLS certs, disable only for local runs")
+		"serve the validating and conversion webhooks; needs TLS certs, disable only for local runs")
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
@@ -82,8 +87,18 @@ func main() {
 	}
 
 	if enableWebhooks {
+		// One validator per served version. Registering only
+		// v1alpha1 would leave v1beta1 as a way around every rule
+		// in validation.go, which is worse than no webhook at all:
+		// it looks covered. The first SetupWithManager also
+		// registers /convert, because both versions are in the
+		// scheme and one of them is the hub.
 		if err := (&webhook.BackupScheduleValidator{}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to set up webhook", "webhook", "BackupSchedule")
+			setupLog.Error(err, "unable to set up webhook", "webhook", "BackupSchedule v1alpha1")
+			os.Exit(1)
+		}
+		if err := (&webhook.BackupScheduleValidatorV1Beta1{}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to set up webhook", "webhook", "BackupSchedule v1beta1")
 			os.Exit(1)
 		}
 	}
