@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	backupv1alpha1 "github.com/Satya-jit/k8s-operator-lab/api/v1alpha1"
+	backupv1beta1 "github.com/Satya-jit/k8s-operator-lab/api/v1beta1"
 )
 
 // frequentThreshold is where a schedule stops looking like a backup
@@ -121,4 +122,38 @@ func validateSchedule(schedule string, path *field.Path, now time.Time) (field.E
 			"spec.schedule fires every %s; that's a lot for a backup — typo?", gap)}
 	}
 	return nil, nil
+}
+
+// ValidateSpecV1Beta1 runs the same rules against the v1beta1 shape.
+// It maps the spec onto the v1alpha1 shape the rules already speak,
+// then rewrites the field paths back, so the error names the field
+// the user actually typed (spec.backup.image, not spec.image).
+// One rule set, two spellings — a second copy of the rules would
+// drift, and the version with the weaker copy becomes the bypass.
+func ValidateSpecV1Beta1(spec backupv1beta1.BackupScheduleSpec, now time.Time) (field.ErrorList, []string) {
+	errs, warnings := ValidateSpec(backupv1alpha1.BackupScheduleSpec{
+		Schedule:  spec.Schedule,
+		Target:    backupv1alpha1.BackupTarget{Kind: spec.Target.Kind, Name: spec.Target.Name},
+		Image:     spec.Backup.Image,
+		Args:      spec.Backup.Args,
+		Retention: spec.Retention.KeepLast,
+		Suspend:   spec.Paused,
+	}, now)
+	for _, err := range errs {
+		err.Field = betaFieldPath(err.Field)
+	}
+	return errs, warnings
+}
+
+func betaFieldPath(path string) string {
+	switch {
+	case path == "spec.retention":
+		return "spec.retention.keepLast"
+	case path == "spec.image":
+		return "spec.backup.image"
+	case strings.HasPrefix(path, "spec.args"):
+		return "spec.backup.args" + strings.TrimPrefix(path, "spec.args")
+	default:
+		return path
+	}
 }
